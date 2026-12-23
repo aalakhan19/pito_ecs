@@ -1218,7 +1218,7 @@ ecs_t* ecs_new(size_t entity_capacity, void* mem_ctx)
     ECS_MTX_INIT(&ecs->entity_lock);
 
     for (size_t i = 0; i < ECS_MAX_COMPONENTS; i++)
-        ECS_MTX_INIT(&ecs->comp_lock[i]);
+        pthread_mutex_init(&ecs->comp_lock[i], NULL);
 
     // Initialize entity pool and queues
     ecs_id_array_init(ecs, &ecs->entity_pool, entity_capacity);
