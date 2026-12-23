@@ -873,6 +873,9 @@ typedef atomic_size_t ecs_atomic_size_t;
 
 #endif
 
+#define ECS_ATOMIC_SIZE_LOAD_ACQUIRE(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define ECS_ATOMIC_SIZE_STORE_RELEASE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+
 #if ECS_OWNED_DELETE_ATOMIC
 #define ECS_ATOMIC_BITS_LOAD(p)         __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define ECS_ATOMIC_BITS_STORE(p, v)     __atomic_store_n((p), (v), __ATOMIC_RELEASE)
@@ -1168,6 +1171,7 @@ static inline size_t ecs_id_array_size(ecs_id_array_t* pool);
 static void ecs_comp_blocks_init(ecs_t* ecs, ecs_comp_blocks_t* array, size_t size, size_t capacity);
 static void ecs_comp_blocks_free(ecs_t* ecs, ecs_comp_blocks_t* array);
 static void ecs_comp_blocks_resize(ecs_t* ecs, ecs_comp_blocks_t* array, ecs_id_t id);
+static void ecs_comp_blocks_grow(ecs_t* ecs, ecs_id_t comp_id, ecs_id_t id);
 static inline size_t ecs_segment_of(size_t block);
 static inline void* ecs_get_raw(ecs_comp_blocks_t* comp_blocks, ecs_id_t entity_id);
 
@@ -1932,12 +1936,8 @@ void ecs_add(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp, void* args)
 
     // Grow the component array now (not deferred) so that ecs_get can safely
     // index into it immediately, since ecs_has already reports the component
-    // as present as soon as the bit above is flipped. Guarded by
-    // comp_lock[comp.id] so this stays correct against ecs_get reading
-    // comp_blocks->blocks[block] under the same lock from another thread.
-    ECS_MTX_LOCK(&ecs->comp_lock[comp.id]);
-    ecs_comp_blocks_resize(ecs, comp_blocks, entity.id);
-    ECS_MTX_UNLOCK(&ecs->comp_lock[comp.id]);
+    // as present as soon as the bit above is flipped.
+    ecs_comp_blocks_grow(ecs, comp.id, entity.id);
 
     ecs_comp_data_t* comp_data = &ecs->comps[comp.id];
 
@@ -1993,7 +1993,8 @@ void* ecs_add_owned(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp, void* args
     ecs_comp_blocks_t* comp_blocks = &ecs->comp_blocks[comp.id];
 
     // TODO: need to grow comp_blocks
-    ECS_ASSERT((size_t)entity.id / ECS_COMP_BLOCK_SIZE < comp_blocks->block_count);
+    ECS_ASSERT((size_t)entity.id / ECS_COMP_BLOCK_SIZE <
+               ECS_ATOMIC_SIZE_LOAD_ACQUIRE(&comp_blocks->block_count));
 
     ecs_bitset_flip(&ecs->entities[entity.id].comp_bits, comp.id, true);
 
@@ -2098,10 +2099,8 @@ void* ecs_insert_owned(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp, void* a
 
     ecs_comp_blocks_t* comp_blocks = &ecs->comp_blocks[comp.id];
 
-    ECS_MTX_LOCK(&ecs->comp_lock[comp.id]);
-    ecs_comp_blocks_resize(ecs, comp_blocks, entity.id);
+    ecs_comp_blocks_grow(ecs, comp.id, entity.id);
     void* comp_ptr = ecs_get_raw(comp_blocks, entity.id);
-    ECS_MTX_UNLOCK(&ecs->comp_lock[comp.id]);
 
     ecs_bitset_t comp_bits = ecs_comp_bits_set(ecs, entity.id, comp.id);
 
@@ -3347,8 +3346,22 @@ static void ecs_comp_blocks_resize(ecs_t* ecs, ecs_comp_blocks_t* array, ecs_id_
         void* data = ECS_MALLOC(ECS_COMP_BLOCK_SIZE * array->comp_size, ecs->mem_ctx);
         ECS_MEMSET(data, 0, ECS_COMP_BLOCK_SIZE * array->comp_size);
         array->segments[segment][block + 1 - ((size_t)1 << segment)] = data;
-        array->block_count++;
+
+        ECS_ATOMIC_SIZE_STORE_RELEASE(&array->block_count, block + 1);
     }
+}
+
+static void ecs_comp_blocks_grow(ecs_t* ecs, ecs_id_t comp_id, ecs_id_t id)
+{
+    ecs_comp_blocks_t* array = &ecs->comp_blocks[comp_id];
+
+    if (id / ECS_COMP_BLOCK_SIZE < ECS_ATOMIC_SIZE_LOAD_ACQUIRE(&array->block_count))
+        return;
+
+    // take lock only when growing
+    ECS_MTX_LOCK(&ecs->comp_lock[comp_id]);
+    ecs_comp_blocks_resize(ecs, array, id);
+    ECS_MTX_UNLOCK(&ecs->comp_lock[comp_id]);
 }
 
 /*=============================================================================
