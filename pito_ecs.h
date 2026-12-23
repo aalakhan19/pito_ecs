@@ -945,9 +945,10 @@ typedef struct
 typedef struct
 {
     size_t  block_count;    // number of allocated blocks
-    size_t  block_capacity; // block pointers available in the segments
+    size_t  first_size_base; // 2^first_size_base blocks
     size_t  comp_size;      // size of one component in bytes
-    void*** segments;       // one segment holds 2^k block pointers
+    void*** segments;
+    void**  first_segment;
 } ecs_comp_blocks_t;
 
 typedef struct
@@ -1172,7 +1173,7 @@ static void ecs_comp_blocks_init(ecs_t* ecs, ecs_comp_blocks_t* array, size_t si
 static void ecs_comp_blocks_free(ecs_t* ecs, ecs_comp_blocks_t* array);
 static void ecs_comp_blocks_resize(ecs_t* ecs, ecs_comp_blocks_t* array, ecs_id_t id);
 static void ecs_comp_blocks_grow(ecs_t* ecs, ecs_id_t comp_id, ecs_id_t id);
-static inline size_t ecs_segment_of(size_t block);
+static inline void** ecs_comp_blocks_slot(ecs_comp_blocks_t* array, size_t block);
 static inline void* ecs_get_raw(ecs_comp_blocks_t* comp_blocks, ecs_id_t entity_id);
 
 /*=============================================================================
@@ -1893,10 +1894,7 @@ static inline void* ecs_get_raw(ecs_comp_blocks_t* comp_blocks, ecs_id_t entity_
     size_t block = (size_t)entity_id / ECS_COMP_BLOCK_SIZE;
     size_t slot  = (size_t)entity_id % ECS_COMP_BLOCK_SIZE;
 
-    size_t segment = ecs_segment_of(block);
-    size_t offset  = block + 1 - ((size_t)1 << segment);
-
-    return (char*)comp_blocks->segments[segment][offset] + (comp_blocks->comp_size * slot);
+    return (char*)*ecs_comp_blocks_slot(comp_blocks, block) + (comp_blocks->comp_size * slot);
 }
 
 void* ecs_get(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp)
@@ -3274,9 +3272,17 @@ static inline size_t ecs_id_array_size(ecs_id_array_t* array)
     return array->size;
 }
 
-static inline size_t ecs_segment_of(size_t block)
+static inline void** ecs_comp_blocks_slot(ecs_comp_blocks_t* array, size_t block)
 {
-    return (sizeof(unsigned long long) * 8 - 1) - (size_t)__builtin_clzll(block + 1);
+    size_t first_size = (size_t)1 << array->first_size_base;
+
+    if (block < first_size)
+        return &array->first_segment[block];
+
+    size_t pos   = block + first_size;
+    size_t hibit = (sizeof(unsigned long long) * 8 - 1) - (size_t)__builtin_clzll(pos);
+
+    return &array->segments[hibit - array->first_size_base][pos - ((size_t)1 << hibit)];
 }
 
 static void ecs_comp_blocks_init(ecs_t* ecs, ecs_comp_blocks_t* array, size_t size, size_t capacity)
@@ -3294,6 +3300,10 @@ static void ecs_comp_blocks_init(ecs_t* ecs, ecs_comp_blocks_t* array, size_t si
     size_t initial_blocks = (capacity + ECS_COMP_BLOCK_SIZE - 1) / ECS_COMP_BLOCK_SIZE;
     if (initial_blocks == 0) initial_blocks = 1;
 
+    // segment 0 covers the initial capacity
+    while (((size_t)1 << array->first_size_base) < initial_blocks)
+        array->first_size_base++;
+
     ecs_comp_blocks_resize(ecs, array, (ecs_id_t)(initial_blocks * ECS_COMP_BLOCK_SIZE - 1));
 }
 
@@ -3306,8 +3316,7 @@ static void ecs_comp_blocks_free(ecs_t* ecs, ecs_comp_blocks_t* array)
 
     for (size_t block = 0; block < array->block_count; block++)
     {
-        size_t segment = ecs_segment_of(block);
-        ECS_FREE(array->segments[segment][block + 1 - ((size_t)1 << segment)], ecs->mem_ctx);
+        ECS_FREE(*ecs_comp_blocks_slot(array, block), ecs->mem_ctx);
     }
 
     for (size_t segment = 0; segment < ECS_COMP_SEGMENTS && array->segments[segment]; segment++)
@@ -3328,24 +3337,29 @@ static void ecs_comp_blocks_resize(ecs_t* ecs, ecs_comp_blocks_t* array, ecs_id_
 
     while (required_block >= array->block_count)
     {
-        size_t block   = array->block_count;
-        size_t segment = ecs_segment_of(block);
+        size_t block      = array->block_count;
+        size_t first_size = (size_t)1 << array->first_size_base;
+        size_t hibit =
+            (sizeof(unsigned long long) * 8 - 1) - (size_t)__builtin_clzll(block + first_size);
+        size_t segment = hibit - array->first_size_base;
 
-        if (block == array->block_capacity)
+        if (!array->segments[segment])
         {
-            size_t segment_size = (size_t)1 << segment;
+            size_t segment_size = first_size << segment;
 
             ECS_ASSERT(ecs_is_valid_capacity(segment_size, sizeof(void*)));
             array->segments[segment] =
                 (void**)ECS_MALLOC(segment_size * sizeof(void*), ecs->mem_ctx);
-            array->block_capacity += segment_size;
+
+            if (segment == 0)
+                array->first_segment = array->segments[0];
         }
 
         // Allocate and zero a new block
         ECS_ASSERT(ecs_is_valid_capacity(ECS_COMP_BLOCK_SIZE, array->comp_size));
         void* data = ECS_MALLOC(ECS_COMP_BLOCK_SIZE * array->comp_size, ecs->mem_ctx);
         ECS_MEMSET(data, 0, ECS_COMP_BLOCK_SIZE * array->comp_size);
-        array->segments[segment][block + 1 - ((size_t)1 << segment)] = data;
+        *ecs_comp_blocks_slot(array, block) = data;
 
         ECS_ATOMIC_SIZE_STORE_RELEASE(&array->block_count, block + 1);
     }
