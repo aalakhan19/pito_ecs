@@ -872,6 +872,9 @@ typedef atomic_size_t ecs_atomic_size_t;
 
 #endif
 
+#define ECS_ATOMIC_PTR_LOAD_ACQUIRE(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define ECS_ATOMIC_PTR_STORE_RELEASE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+
 #if ECS_OWNED_DELETE_ATOMIC
 #define ECS_ATOMIC_BITS_LOAD(p)         __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define ECS_ATOMIC_BITS_STORE(p, v)     __atomic_store_n((p), (v), __ATOMIC_RELEASE)
@@ -938,12 +941,19 @@ typedef struct
     ecs_id_t* data;
 } ecs_id_array_t;
 
+typedef struct ecs_retired_s
+{
+    void*                 ptr;
+    struct ecs_retired_s* next;
+} ecs_retired_t;
+
 typedef struct
 {
     size_t  block_count;    // number of allocated blocks
     size_t  block_capacity; // capacity of the blocks[] pointer array
     size_t  comp_size;      // size of one component in bytes
     void**  blocks;         // array of pointers to fixed-size blocks
+    ecs_retired_t* retired; // replaced blocks[] arrays
 } ecs_comp_blocks_t;
 
 typedef struct
@@ -1051,7 +1061,7 @@ struct ecs_s
     ecs_arena_t        arena;
     void*              mem_ctx;
     ecs_mtx_t          lock;
-    ecs_mtx_t          comp_lock[ECS_MAX_COMPONENTS]; // guards comp_blocks[i]->blocks growth/lookup
+    ecs_mtx_t          comp_lock[ECS_MAX_COMPONENTS]; // guards comp_blocks[i] growth
     ecs_mtx_t          entity_lock;                   // guards the entities array (data + growth)
 };
 
@@ -1887,7 +1897,8 @@ static inline void* ecs_get_raw(ecs_comp_blocks_t* comp_blocks, ecs_id_t entity_
     size_t block = (size_t)entity_id / ECS_COMP_BLOCK_SIZE;
     size_t slot  = (size_t)entity_id % ECS_COMP_BLOCK_SIZE;
 
-    return (char*)comp_blocks->blocks[block] + (comp_blocks->comp_size * slot);
+    void** blocks = ECS_ATOMIC_PTR_LOAD_ACQUIRE(&comp_blocks->blocks);
+    return (char*)blocks[block] + (comp_blocks->comp_size * slot);
 }
 
 void* ecs_get(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp)
@@ -1896,16 +1907,10 @@ void* ecs_get(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp)
     ECS_ASSERT(ecs_is_valid_id(entity.id));
     ECS_ASSERT(ecs_is_valid_component_id(comp.id));
 
-    ECS_MTX_LOCK(&ecs->comp_lock[comp.id]);
-
     ECS_ASSERT(ecs_is_component_ready(ecs, comp.id));
     ECS_ASSERT(ecs_is_entity_ready(ecs, entity.id));
 
-    void* ptr = ecs_get_raw(&ecs->comp_blocks[comp.id], entity.id);
-
-    ECS_MTX_UNLOCK(&ecs->comp_lock[comp.id]);
-
-    return ptr;
+    return ecs_get_raw(&ecs->comp_blocks[comp.id], entity.id);
 }
 
 void ecs_add(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp, void* args)
@@ -1933,9 +1938,8 @@ void ecs_add(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp, void* args)
 
     // Grow the component array now (not deferred) so that ecs_get can safely
     // index into it immediately, since ecs_has already reports the component
-    // as present as soon as the bit above is flipped. Guarded by
-    // comp_lock[comp.id] so this stays correct against ecs_get reading
-    // comp_blocks->blocks[block] under the same lock from another thread.
+    // as present as soon as the bit above is flipped. comp_lock[comp.id]
+    // locks growth, readers dont lock.
     ECS_MTX_LOCK(&ecs->comp_lock[comp.id]);
     ecs_comp_blocks_resize(ecs, comp_blocks, entity.id);
     ECS_MTX_UNLOCK(&ecs->comp_lock[comp.id]);
@@ -3317,6 +3321,14 @@ static void ecs_comp_blocks_free(ecs_t* ecs, ecs_comp_blocks_t* array)
     }
 
     ECS_FREE(array->blocks, ecs->mem_ctx);
+
+    while (array->retired)
+    {
+        ecs_retired_t* next = array->retired->next;
+        ECS_FREE(array->retired->ptr, ecs->mem_ctx);
+        ECS_FREE(array->retired, ecs->mem_ctx);
+        array->retired = next;
+    }
 }
 
 static void ecs_comp_blocks_resize(ecs_t* ecs, ecs_comp_blocks_t* array, ecs_id_t id)
@@ -3336,13 +3348,18 @@ static void ecs_comp_blocks_resize(ecs_t* ecs, ecs_comp_blocks_t* array, ecs_id_
             size_t old_capacity = array->block_capacity;
             size_t new_capacity = old_capacity * 2;
 
-            ECS_ASSERT(ecs_is_valid_capacity(array->block_capacity, sizeof(void*)));
-            array->blocks = (void**)ecs_realloc_zero(ecs,
-                                                     array->blocks,
-                                                     old_capacity * sizeof(void*),
-                                                     new_capacity * sizeof(void*));
+            ECS_ASSERT(ecs_is_valid_capacity(new_capacity, sizeof(void*)));
+            void** blocks = (void**)ECS_MALLOC(new_capacity * sizeof(void*), ecs->mem_ctx);
+            ECS_MEMCPY(blocks, array->blocks, old_capacity * sizeof(void*));
+            ECS_MEMSET(blocks + old_capacity, 0, (new_capacity - old_capacity) * sizeof(void*));
 
+            ecs_retired_t* retired =
+                (ecs_retired_t*)ECS_MALLOC(sizeof(ecs_retired_t), ecs->mem_ctx);
+            retired->ptr   = array->blocks;
+            retired->next  = array->retired;
+            array->retired = retired;
 
+            ECS_ATOMIC_PTR_STORE_RELEASE(&array->blocks, blocks);
             array->block_capacity = new_capacity;
         }
 
