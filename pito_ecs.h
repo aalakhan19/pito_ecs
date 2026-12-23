@@ -847,11 +847,33 @@ static void ecs_mtx_init_recursive(pthread_mutex_t* m)
 #define ECS_MTX_UNLOCK(m)  pthread_mutex_unlock(m)
 #define ECS_MTX_DESTROY(m) pthread_mutex_destroy(m)
 
+#if defined(__x86_64__)
+#define ECS_CPU_RELAX() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define ECS_CPU_RELAX() __builtin_arm_yield()
+#else
+#define ECS_CPU_RELAX() ((void)0)
+#endif
+
 typedef struct
 {
-    ecs_mtx_t mtx;
+    int locked;
     char pad[ECS_CACHE_LINE_SIZE];
-} ecs_padded_mtx_t;
+} ecs_padded_spin_t;
+
+static inline void ecs_spin_lock(ecs_padded_spin_t* spin)
+{
+    while (__atomic_exchange_n(&spin->locked, 1, __ATOMIC_ACQUIRE))
+    {
+        while (__atomic_load_n(&spin->locked, __ATOMIC_RELAXED))
+            ECS_CPU_RELAX();
+    }
+}
+
+static inline void ecs_spin_unlock(ecs_padded_spin_t* spin)
+{
+    __atomic_store_n(&spin->locked, 0, __ATOMIC_RELEASE);
+}
 
 #if defined(__cplusplus)
 
@@ -1062,7 +1084,7 @@ struct ecs_s
     ecs_arena_t        arena;
     void*              mem_ctx;
     ecs_mtx_t          lock;
-    ecs_padded_mtx_t   comp_lock[ECS_MAX_COMPONENTS]; // guards comp_blocks[i]->blocks growth/lookup
+    ecs_padded_spin_t  comp_lock[ECS_MAX_COMPONENTS]; // guards comp_blocks[i]->blocks growth/lookup
     ecs_mtx_t          entity_lock;                   // guards the entities array (data + growth)
 };
 
@@ -1229,7 +1251,7 @@ ecs_t* ecs_new(size_t entity_capacity, void* mem_ctx)
     ECS_MTX_INIT(&ecs->entity_lock);
 
     for (size_t i = 0; i < ECS_MAX_COMPONENTS; i++)
-        ECS_MTX_INIT(&ecs->comp_lock[i].mtx);
+        ecs->comp_lock[i].locked = 0;
 
     // Initialize entity pool and queues
     ecs_id_array_init(ecs, &ecs->entity_pool, entity_capacity);
@@ -1298,9 +1320,6 @@ void ecs_free(ecs_t* ecs)
 
     ECS_MTX_DESTROY(&ecs->lock);
     ECS_MTX_DESTROY(&ecs->entity_lock);
-
-    for (size_t i = 0; i < ECS_MAX_COMPONENTS; i++)
-        ECS_MTX_DESTROY(&ecs->comp_lock[i].mtx);
 
     ECS_FREE(ecs, ecs->mem_ctx);
 }
@@ -1907,14 +1926,14 @@ void* ecs_get(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp)
     ECS_ASSERT(ecs_is_valid_id(entity.id));
     ECS_ASSERT(ecs_is_valid_component_id(comp.id));
 
-    ECS_MTX_LOCK(&ecs->comp_lock[comp.id].mtx);
+    ecs_spin_lock(&ecs->comp_lock[comp.id]);
 
     ECS_ASSERT(ecs_is_component_ready(ecs, comp.id));
     ECS_ASSERT(ecs_is_entity_ready(ecs, entity.id));
 
     void* ptr = ecs_get_raw(&ecs->comp_blocks[comp.id], entity.id);
 
-    ECS_MTX_UNLOCK(&ecs->comp_lock[comp.id].mtx);
+    ecs_spin_unlock(&ecs->comp_lock[comp.id]);
 
     return ptr;
 }
@@ -1947,9 +1966,9 @@ void ecs_add(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp, void* args)
     // as present as soon as the bit above is flipped. Guarded by
     // comp_lock[comp.id] so this stays correct against ecs_get reading
     // comp_blocks->blocks[block] under the same lock from another thread.
-    ECS_MTX_LOCK(&ecs->comp_lock[comp.id].mtx);
+    ecs_spin_lock(&ecs->comp_lock[comp.id]);
     ecs_comp_blocks_resize(ecs, comp_blocks, entity.id);
-    ECS_MTX_UNLOCK(&ecs->comp_lock[comp.id].mtx);
+    ecs_spin_unlock(&ecs->comp_lock[comp.id]);
 
     ecs_comp_data_t* comp_data = &ecs->comps[comp.id];
 
@@ -2110,10 +2129,10 @@ void* ecs_insert_owned(ecs_t* ecs, ecs_entity_t entity, ecs_comp_t comp, void* a
 
     ecs_comp_blocks_t* comp_blocks = &ecs->comp_blocks[comp.id];
 
-    ECS_MTX_LOCK(&ecs->comp_lock[comp.id].mtx);
+    ecs_spin_lock(&ecs->comp_lock[comp.id]);
     ecs_comp_blocks_resize(ecs, comp_blocks, entity.id);
     void* comp_ptr = ecs_get_raw(comp_blocks, entity.id);
-    ECS_MTX_UNLOCK(&ecs->comp_lock[comp.id].mtx);
+    ecs_spin_unlock(&ecs->comp_lock[comp.id]);
 
     ecs_bitset_t comp_bits = ecs_comp_bits_set(ecs, entity.id, comp.id);
 
